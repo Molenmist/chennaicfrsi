@@ -25,7 +25,7 @@ A Flask and Supabase-powered student registration and administration portal.
 1. Clone the repository.
 2. Install dependencies:
 
-   pip install -r requirements.txt
+   uv sync
 
 3. Create a `.env` file using the configuration below:
 

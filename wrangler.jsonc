@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "chennaicfrsi",
+  "main": "worker.py",
+  "compatibility_date": "2026-12-31",
+  "compatibility_flags": ["python_workers"],
+  "assets": {
+    "directory": "./public/",
+  },
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "3f1f36576f3a4a14a091949bad8c9a06",
+    },
+  ],
+  "services": [
+    {
+      "binding": "CRYPTO_SERVICE",
+      "service": "chennaicfrsi-crypto",
+      "entrypoint": "CryptoService",
+    },
+  ],
+}

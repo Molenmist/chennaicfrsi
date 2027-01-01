@@ -14,7 +14,7 @@ load_dotenv()
 
 import psycopg
 from flask import (Flask, abort, flash, make_response, redirect, render_template,
-                   request,  session, url_for)
+                   request,  session, url_for, has_request_context)
 from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -31,8 +31,8 @@ app.config.update(
 )
 
 BATCHES = [
-    ("AI", "Artificial Intelligence (AI)", "Explore AI concepts and practical generative AI tools."),
-    ("ML", "Machine Learning (ML)", "Build foundations in the machine learning pathway."),
+    ("AI_ML", "AI & ML", "Artificial Intelligence and Machine Learning."),
+    ("GEN_AI", "GEN-AI", "Generative Artificial Intelligence."),
 ]
 ELIGIBILITY = "B.Tech or B.Sc qualification; no prior coding experience required."
 STATUSES = ["New", "Shortlisted", "Rejected", "Contacted"]
@@ -67,12 +67,40 @@ def row_factory(cursor):
     return lambda values: Row(zip(names, values))
 
 class Database:
-    """One Postgres transaction: commits on success, rolls back on error, then closes."""
+    """One PostgreSQL transaction using Hyperdrive on Cloudflare."""
+
     def __enter__(self):
-        if not DATABASE_URL:
-            raise RuntimeError("Set DATABASE_URL to your Supabase connection string (see README).")
-        # prepare_threshold=None keeps this compatible with the Supabase connection pooler.
-        self.conn = psycopg.connect(DATABASE_URL, row_factory=row_factory, prepare_threshold=None)
+        worker_env = (
+            request.environ.get("workers.env")
+            if has_request_context()
+            else None
+        )
+
+        if worker_env is not None:
+            hd = worker_env.HYPERDRIVE
+
+            self.conn = psycopg.connect(
+                host=hd.host,
+                port=int(hd.port),
+                user=hd.user,
+                password=hd.password,
+                dbname=hd.database,
+                sslmode="disable",
+                row_factory=row_factory,
+                prepare_threshold=None,
+            )
+        else:
+            if not DATABASE_URL:
+                raise RuntimeError(
+                    "Set DATABASE_URL for local database development."
+                )
+
+            self.conn = psycopg.connect(
+                DATABASE_URL,
+                row_factory=row_factory,
+                prepare_threshold=None,
+            )
+
         return self
 
     def __exit__(self, *exc):
@@ -83,9 +111,33 @@ class Database:
             sql = sql.replace("?", "%s")
         return self.conn.execute(sql, params)
 
+
 def db():
     return Database()
+def hash_password(password):
+    worker_env = request.environ.get("workers.env")
 
+    if worker_env is not None:
+        from pyodide.ffi import run_sync
+        return run_sync(
+            worker_env.CRYPTO_SERVICE.hashPassword(password)
+        )
+
+    return generate_password_hash(password)
+
+
+def verify_password(password, stored_hash):
+    worker_env = request.environ.get("workers.env")
+
+    if worker_env is not None:
+        from pyodide.ffi import run_sync
+        return bool(run_sync(
+            worker_env.CRYPTO_SERVICE.verifyPassword(
+                password, stored_hash
+            )
+        ))
+
+    return check_password_hash(stored_hash, password)
 def init_db():
     with db() as con:
         con.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -146,22 +198,43 @@ def send_confirmation(email, name, reg_id, batch):
     host = os.environ.get("SMTP_HOST")
     if not host:
         return False
+
+    # Convert course code to its display name.
+    batch_names = {
+        "AI_ML": "AI & ML",
+        "GEN_AI": "GEN-AI",
+    }
+    batch_name = batch_names.get(batch, batch)
+
     msg = EmailMessage()
     msg["Subject"] = f"CFRSI registration confirmation – {reg_id}"
     msg["From"] = os.environ.get("SMTP_FROM", "noreply@localhost")
     msg["To"] = email
+
     msg.set_content(
-        f"Hello {name},\n\nYour CFRSI {batch} registration has been received.\n"
-        f"Registration ID: {reg_id}\nApplication status: New\n\n"
-        "This is an automated confirmation. CFRSI – Centre for Future Ready Skilling and Innovation."
+        f"Hello {name},\n\n"
+        f"Your CFRSI {batch_name} registration has been received.\n"
+        f"Registration ID: {reg_id}\n"
+        "Application status: New\n\n"
+        "This is an automated confirmation. "
+        "CFRSI – Centre for Future Ready Skilling and Innovation."
     )
-    with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587")), timeout=15) as server:
+
+    with smtplib.SMTP(
+        host,
+        int(os.environ.get("SMTP_PORT", "587")),
+        timeout=15
+    ) as server:
         server.starttls()
+
         user = os.environ.get("SMTP_USER")
         password = os.environ.get("SMTP_PASSWORD")
+
         if user:
             server.login(user, password or "")
+
         server.send_message(msg)
+
     return True
 
 @app.route("/")
@@ -180,9 +253,19 @@ def program_detail(code):
     return render_template("program_detail.html", batch=batch)
 
 def parse_dob(text):
+    if not text:
+        return None
+
+    # New calendar input format: YYYY-MM-DD
+    try:
+        return date.fromisoformat(text)
+    except (ValueError, TypeError):
+        pass
+
+    # Continue accepting the old format for existing records/forms.
     try:
         return datetime.strptime(text, DATE_FORMAT).date()
-    except ValueError:
+    except (ValueError, TypeError):
         return None
 
 def clean_mobile(text):
@@ -191,24 +274,27 @@ def clean_mobile(text):
     return match.group(1) if match else None
 
 def age_on(born, day):
-    return day.year - born.year - ((day.month, day.day) < (born.month, born.day))
+    if not born or not day:
+        return None
 
-
+    return day.year - born.year - (
+        (day.month, day.day) < (born.month, born.day)
+    )
 def read_student(form):
     """Validate the registration fields."""
     data = {k: form.get(k, "").strip() for k in STUDENT_FIELDS}
 
-    # These three fields have been removed from the registration form.
     removed_fields = ["center_name", "grow_batch_no", "aspirant_id"]
 
-    # Keep the fields available for existing database columns,
-    # but do not require them from the applicant.
     for field in removed_fields:
         data[field] = None
 
+    # Batch Start Date is optional.
+    optional_fields = removed_fields + ["batch_start_date"]
+
     required_fields = [
         field for field in STUDENT_FIELDS
-        if field not in removed_fields
+        if field not in optional_fields
     ]
 
     if not all(data[field] for field in required_fields):
@@ -226,23 +312,38 @@ def read_student(form):
         data[key] = number
 
     born = parse_dob(data["date_of_birth"])
+
     if not born:
-        return data, "Enter the date of birth as DD/MMM/YYYY, for example 01/Jun/2004."
+        return data, "Choose a valid date of birth."
 
-    try:
-        start = date.fromisoformat(data["batch_start_date"])
-    except ValueError:
-        return data, "Choose a valid batch start date."
+    if born >= date.today():
+        return data, "Date of birth cannot be today or a future date."
 
-    if born >= date.today() or not 14 <= age_on(born, start) <= 80:
-        return data, "Check the date of birth and batch start date."
+    start = None
+
+    if data["batch_start_date"]:
+        try:
+            start = date.fromisoformat(data["batch_start_date"])
+        except ValueError:
+            return data, "Choose a valid batch start date."
+
+        if start < born:
+            return data, "Batch start date cannot be before date of birth."
+
+    reference_day = start or date.today()
+    age = age_on(born, reference_day)
+
+    if not 14 <= age <= 80:
+        return data, "Check the date of birth."
 
     if (data["counselling_status"] not in COUNSELLING
             or data["gender"] not in GENDERS
             or data["qualification"] not in QUALIFICATIONS):
         return data, "Choose a valid option in each list."
 
-    data["date_of_birth"], data["batch_start_date"] = born, start
+    data["date_of_birth"] = born
+    data["batch_start_date"] = start
+
     return data, None
 
 @app.template_filter("dmy")
@@ -251,14 +352,28 @@ def dmy(value):
 
 @app.template_filter("string_dates")
 def string_dates(row):
-    """Format stored dates the way the edit form inputs expect them."""
-    return {**row, "date_of_birth": dmy(row["date_of_birth"]),
-            "batch_start_date": row["batch_start_date"].isoformat()}
-
+    """Format dates for HTML date inputs."""
+    return {
+        **row,
+        "date_of_birth": (
+            row["date_of_birth"].isoformat()
+            if row["date_of_birth"] else ""
+        ),
+        "batch_start_date": (
+            row["batch_start_date"].isoformat()
+            if row["batch_start_date"] else ""
+        ),
+    }
 def register_page(status=200):
-    return render_template("register.html", batches=BATCHES, form=request.form,
-                           counselling=COUNSELLING, genders=GENDERS,
-                           qualifications=QUALIFICATIONS), status
+    return render_template(
+        "register.html",
+        batches=BATCHES,
+        form=request.form,
+        counselling=COUNSELLING,
+        genders=GENDERS,
+        qualifications=QUALIFICATIONS,
+        today=date.today().isoformat()
+    ), status
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -271,8 +386,8 @@ def register():
         error = "Dashboard password must be at least 8 characters."
     if not error and request.form.get("consent") != "on":
         error = "Please confirm the consent statement before submitting."
-    if not error and program not in ["AI", "ML"]:
-        error = "Choose a program."
+    if not error and program not in ["AI_ML", "GEN_AI"]:
+        error = "Choose a valid course."
     if error:
         flash(error, "danger")
         return register_page(400)
@@ -284,7 +399,7 @@ def register():
             batch_id = con.execute("SELECT id FROM course_batches WHERE code=?", (program,)).fetchone()["id"]
             student_id = con.execute(
                 f"INSERT INTO students ({','.join(columns)}) VALUES ({','.join('?' * len(columns))}) RETURNING id",
-                [data[k] for k in STUDENT_FIELDS] + [generate_password_hash(password), now]).fetchone()["id"]
+                [data[k] for k in STUDENT_FIELDS] + [hash_password(password), now]).fetchone()["id"]
             registration_pk = con.execute("""INSERT INTO registrations
                 (registration_id,student_id,batch_id,status,registered_at) VALUES(?,?,?,?,?) RETURNING id""",
                 (reg_id, student_id, batch_id, "New", now)).fetchone()["id"]
@@ -308,7 +423,7 @@ def student_login():
         password = request.form.get("password","")
         with db() as con:
             row = con.execute("SELECT * FROM students WHERE email=?", (email,)).fetchone()
-        if row and check_password_hash(row["password_hash"], password):
+        if row and verify_password(password, row["password_hash"]):
             session.clear()
             session["student_id"] = row["id"]
             return redirect(url_for("student_dashboard"))
@@ -354,7 +469,7 @@ def admin_login():
         password = request.form.get("password","")
         with db() as con:
             admin = con.execute("SELECT * FROM admins WHERE username=?", (username,)).fetchone()
-        if admin and check_password_hash(admin["password_hash"],password):
+        if admin and verify_password(password, admin["password_hash"]):
             session.clear()
             session["admin_id"] = admin["id"]
             session["admin_username"] = admin["username"]
@@ -378,16 +493,17 @@ def admin_dashboard():
     if search:
         where.append("(s.full_name ILIKE ? OR s.email ILIKE ? OR s.mobile ILIKE ? OR r.registration_id ILIKE ? OR s.aspirant_id ILIKE ?)")
         params += [f"%{search}%"]*5
-    if batch in ["AI","ML"]:
-        where.append("b.code=?"); params.append(batch)
+    if batch in ["AI_ML", "GEN_AI"]:
+        where.append("b.code=?")
+        params.append(batch)
     if status in STATUSES:
         where.append("r.status=?"); params.append(status)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     with db() as con:
         stats = {
             "total": con.execute("SELECT COUNT(*) FROM registrations").fetchone()[0],
-            "AI": con.execute("SELECT COUNT(*) FROM registrations r JOIN course_batches b ON b.id=r.batch_id WHERE b.code='AI'").fetchone()[0],
-            "ML": con.execute("SELECT COUNT(*) FROM registrations r JOIN course_batches b ON b.id=r.batch_id WHERE b.code='ML'").fetchone()[0],
+            "AI_ML": con.execute("SELECT COUNT(*) FROM registrations r JOIN course_batches b ON b.id = r.batch_id WHERE b.code = 'AI_ML'").fetchone()[0],
+            "GEN_AI": con.execute("SELECT COUNT(*) FROM registrations r JOIN course_batches b ON b.id = r.batch_id WHERE b.code = 'GEN_AI' ").fetchone()[0],
             "New": con.execute("SELECT COUNT(*) FROM registrations WHERE status='New'").fetchone()[0],
             "Shortlisted": con.execute("SELECT COUNT(*) FROM registrations WHERE status='Shortlisted'").fetchone()[0],
             "Rejected": con.execute("SELECT COUNT(*) FROM registrations WHERE status='Rejected'").fetchone()[0],
@@ -480,7 +596,7 @@ def admin_announcements():
         title = request.form.get("title","").strip()
         body = request.form.get("body","").strip()
         audience = request.form.get("audience","all")
-        if title and body and audience in ["all","AI","ML"]:
+        if title and body and audience in ["all", "AI_ML", "GEN_AI"]:
             with db() as con:
                 con.execute("INSERT INTO announcements(title,body,audience,created_at,created_by) VALUES(?,?,?,?,?)",
                             (title,body,audience,datetime.now().isoformat(timespec="seconds"),session["admin_username"]))
@@ -681,8 +797,7 @@ def bad_request(error):
 def not_found(_):
     return render_template("error.html", code=404, message="The page or record you requested could not be found."), 404
 
-init_db()
-
 if __name__ == "__main__":
+    init_db()
     app.run(host=os.environ.get("HOST","127.0.0.1"), port=int(os.environ.get("PORT","5000")),
             debug=os.environ.get("FLASK_DEBUG","0") == "1")

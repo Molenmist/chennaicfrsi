@@ -1,14 +1,30 @@
+# Python
 __pycache__/
+*.py[cod]
 .venv/
+.venv-workers/
+
+# Environment and secrets
 .env
-instance/*.sqlite3
+.env.*
+!.env.example
+
+# Cloudflare generated files
+.wrangler/
+python_modules/
+
+# Local development
+.vscode/
+instance/
 uploads/*
 !uploads/.gitkeep
 
-.env
-.venv/
-__pycache__/
-instance/
-uploads/
+# Python build files
+build/
+dist/
+*.egg-info/
 
-.env
+# Temporary files
+*.backup
+*.before-date-course-update
+crypto-worker/.wrangler/
