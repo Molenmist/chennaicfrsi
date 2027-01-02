@@ -38,3 +38,5 @@ A Flask and Supabase-powered student registration and administration portal.
 ## Security
 
 Never commit `.env` files, database passwords, or Supabase secret keys.
+
+<!-- Cloudflare auto-deploy test -->
